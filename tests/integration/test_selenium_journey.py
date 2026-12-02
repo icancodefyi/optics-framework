@@ -13,6 +13,7 @@ pytest.importorskip("selenium")
 from selenium.webdriver.common.selenium_manager import SeleniumManager  # noqa: E402
 
 from optics_framework.helper.execute import run_project  # noqa: E402
+from tests.integration import network_site  # noqa: E402
 
 pytestmark = pytest.mark.black_box
 
@@ -79,18 +80,18 @@ def server_url():
         server.wait()
 
 
-def _project(tmp_path, server_url, steps):
+def _project(tmp_path, server_url, steps, *, config=CONFIG, elements=ELEMENTS, start=STORE_URL):
     modules = [
         "module_name,module_step,param_1,param_2",
-        f"Open Store,Launch App,{STORE_URL}",
+        f"Open Store,Launch App,{start}",
         *(f"Journey,{step}" for step in steps),
         "Close Store,Close And Terminate App",
     ]
     files = {
-        "config.yaml": CONFIG.format(url=server_url),
+        "config.yaml": config.format(url=server_url),
         "test_cases/test_cases.csv": TEST_CASES,
         "modules/modules.csv": "\n".join(modules) + "\n",
-        "test_data/elements.csv": ELEMENTS,
+        "test_data/elements.csv": elements,
     }
     for name, content in files.items():
         path = tmp_path / name
@@ -199,3 +200,27 @@ def test_a_journey_uploads_a_file_through_its_field_label(tmp_path, server_url):
         "Assert Presence,Attached: notes.txt",
     ])
     assert run_project(project, use_printer=False) is True
+
+
+NETWORK_CONFIG = CONFIG.replace("        browserName: chrome\n", "        browserName: chrome\n        network_capture: true\n")
+
+
+@pytest.fixture(scope="module")
+def site_url():
+    with network_site.serve() as url:
+        yield url
+
+
+@pytest.mark.parametrize(("steps", "passes"), network_site.JOURNEYS)
+def test_a_suite_checks_the_responses_a_page_loads(tmp_path, server_url, site_url, steps, passes):
+    network_site.Handler.reset_flaky()
+    project = _project(
+        tmp_path, server_url, steps, config=NETWORK_CONFIG, elements=network_site.elements_csv("css="), start=site_url,
+    )
+    assert run_project(project, use_printer=False) is passes
+
+
+def test_capturing_responses_needs_the_capability(tmp_path, server_url, site_url):
+    steps = ["Capture Network Responses,/api/orders"]
+    project = _project(tmp_path, server_url, steps, elements=network_site.elements_csv("css="), start=site_url)
+    assert run_project(project, use_printer=False) is False

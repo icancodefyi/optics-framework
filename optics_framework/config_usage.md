@@ -36,6 +36,7 @@ driver_sources:
         browserURL: <website name>
         }
 ```
+Add `network_capture: true` to the capabilities to use `Capture Network Responses` and `Assert Network Response` (Chrome only). chromedriver then keeps a log of the session's network events, so leave it off for suites that do not check responses.
 
 ### ble
 - What it does: Drives a phone through a USB HID dongle that pairs with it over Bluetooth as a keyboard and pointer.

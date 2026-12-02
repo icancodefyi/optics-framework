@@ -1,3 +1,6 @@
+import base64
+import json
+import time
 from selenium import webdriver
 from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, WebDriverException
 from selenium.webdriver.chrome.options import Options as ChromeOptions
@@ -7,7 +10,10 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select
 from typing import Any, Dict, Optional
 from optics_framework.common.utils import TEXT_OR_VALUE_JS, SpecialKey, strip_sensitive_prefix
-from optics_framework.common.driver_interface import DriverInterface
+from optics_framework.common.driver_interface import DriverInterface, NetworkResponse
+from optics_framework.common.network_capture import (
+    CapturedResponse, ResponseStore, body_unfinished, no_response,
+)
 from optics_framework.common.session_liveness import is_webdriver_server_unreachable
 from optics_framework.common.logging_config import internal_logger, redact_secret_values
 from optics_framework.common.eventSDK import EventSDK
@@ -20,7 +26,13 @@ class SeleniumDriver(DriverInterface):
     ACTION_NOT_SUPPORTED = "Action not supported in Selenium."
     SETUP_NOT_INITIALIZED = "Selenium setup not initialized. Call start_session() first."
     DEFAULT_ELEMENT_TIMEOUT_MS = 10000
-    _OPTICS_CAPABILITIES = frozenset({"browserURL", "element_timeout_ms"})
+    _OPTICS_CAPABILITIES = frozenset({"browserURL", "element_timeout_ms", "network_capture"})
+    NETWORK_POLL_S = 0.1
+    # A remote driver has neither command registered, but chromedriver serves both.
+    _NETWORK_COMMANDS = {
+        "opticsPerformanceLog": ("POST", "/session/$sessionId/se/log"),
+        "opticsCdp": ("POST", "/session/$sessionId/goog/cdp/execute"),
+    }
 
     @staticmethod
     def is_dead_session_error(exc: BaseException) -> bool:
@@ -46,6 +58,9 @@ class SeleniumDriver(DriverInterface):
 
         self.browser_url: str = str(self.capabilities.get("browserURL", "about:blank"))
         self.element_timeout_s: float = int(self.capabilities.get("element_timeout_ms", self.DEFAULT_ELEMENT_TIMEOUT_MS)) / 1000
+        self.network_capture = bool(self.capabilities.get("network_capture", False))
+        self._chrome = False
+        self._responses = ResponseStore()
         self.initialized = True
 
     def start_session(
@@ -69,12 +84,19 @@ class SeleniumDriver(DriverInterface):
         internal_logger.debug(f"Final capabilities being applied: {redact_secret_values(all_caps)}")
 
         self._set_options_capabilities(options, all_caps)
+        self._chrome = browser_name_val == "chrome"
+        if self.network_capture and self._chrome:
+            # chromedriver buffers every network event of the session once this is on, so a suite opts in.
+            options.set_capability("goog:loggingPrefs", {**all_caps.get("goog:loggingPrefs", {}), "performance": "ALL"})
 
         try:
             self.driver = webdriver.Remote(
                 command_executor=self.selenium_server_url,
                 options=options
             )
+            if self.network_capture and self._chrome:
+                for name, (method, url) in self._NETWORK_COMMANDS.items():
+                    self.driver.command_executor.add_command(name, method, url)
             if event_name:
                 internal_logger.debug(
                     f"Starting Selenium session with event: {event_name}")
@@ -142,6 +164,7 @@ class SeleniumDriver(DriverInterface):
                 internal_logger.error(f"Failed to end Selenium session: {e}")
             finally:
                 self.driver = None
+                self._responses.clear()
                 self.event_sdk.send_all_events()
 
     def force_terminate_app(self, app_name: str, event_name: Optional[str] = None) -> None:
@@ -271,6 +294,54 @@ class SeleniumDriver(DriverInterface):
                 raise
             with driver.file_detector_context(UselessFileDetector):
                 field.send_keys("\n".join(paths))
+
+    def start_network_capture(self, url_pattern: str) -> None:
+        self._require_network_capture()
+        # Events from before the capture are read and dropped, so they cannot count as its first response.
+        self._read_network_log()
+        self._responses.start(url_pattern)
+
+    def wait_for_network_response(self, url_pattern: str, timeout_s: float, with_body: bool) -> NetworkResponse:
+        self._require_network_capture()
+        self._responses.require(url_pattern)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            self._read_network_log()
+            captured = self._responses.latest(url_pattern)
+            if captured is not None and (not with_body or captured.finished):
+                return self._network_response(captured, with_body)
+            if time.monotonic() >= deadline:
+                raise no_response(url_pattern, timeout_s) if captured is None else body_unfinished(captured.url, timeout_s)
+            time.sleep(self.NETWORK_POLL_S)
+
+    def _require_network_capture(self) -> None:
+        self.require_webdriver()
+        if not self._chrome:
+            raise OpticsError(Code.E0105, message="Network capture works only with Chrome in the Selenium driver.")
+        if not self.network_capture:
+            raise OpticsError(Code.E0104, message="Set 'network_capture: true' in the selenium capabilities to capture network responses.")
+
+    def _read_network_log(self) -> None:
+        for entry in self.require_webdriver().execute("opticsPerformanceLog", {"type": "performance"})["value"]:
+            event = json.loads(entry["message"])["message"]
+            params = event["params"]
+            if event["method"] == "Network.responseReceived":
+                self._responses.offer(CapturedResponse(params["response"]["url"], int(params["response"]["status"]), params["requestId"]))
+            elif event["method"] == "Network.loadingFinished":
+                self._responses.finish(params["requestId"])
+
+    def _network_response(self, captured: CapturedResponse, with_body: bool) -> NetworkResponse:
+        if not with_body:
+            return NetworkResponse(url=captured.url, status=captured.status, body=None)
+        try:
+            result = self.require_webdriver().execute(
+                "opticsCdp", {"cmd": "Network.getResponseBody", "params": {"requestId": captured.handle}},
+            )["value"]
+        except WebDriverException as e:
+            # The caller keeps waiting, as it does for a response whose status or text does not match.
+            return NetworkResponse(url=captured.url, status=captured.status, body=None, body_error=e)
+        body = base64.b64decode(result["body"]).decode("utf-8", errors="replace") if result.get("base64Encoded") else result["body"]
+        return NetworkResponse(url=captured.url, status=captured.status, body=body)
 
     def press_element(self, element, repeat: int = 1, event_name: str | None = None) -> None:
         """
